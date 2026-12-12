@@ -88,6 +88,8 @@ fun DashboardScreen(
     onDismissPrivacyAlert: () -> Unit,
     onRequestBluetoothPermission: () -> Unit,
     onOpenBluetoothSettings: () -> Unit,
+    onOpenVolumePanel: () -> Unit,
+    onUnmuteResumeMedia: () -> Unit,
     onOpenDiagnosticsTest: () -> Unit,
     onPreviewFloatingBar: () -> Unit,
     onRefresh: () -> Unit
@@ -243,6 +245,8 @@ fun DashboardScreen(
                             MediaAudioCard(
                                 routingState = routingState,
                                 onMediaVolumeChange = onMediaVolumeChange,
+                                onUnmuteResumeMedia = onUnmuteResumeMedia,
+                                onOpenVolumePanel = onOpenVolumePanel,
                                 onOpenBluetoothSettings = onOpenBluetoothSettings,
                                 onOpenDiagnosticsTest = onOpenDiagnosticsTest
                             )
@@ -261,6 +265,8 @@ fun DashboardScreen(
                         MediaAudioCard(
                             routingState = routingState,
                             onMediaVolumeChange = onMediaVolumeChange,
+                            onUnmuteResumeMedia = onUnmuteResumeMedia,
+                            onOpenVolumePanel = onOpenVolumePanel,
                             onOpenBluetoothSettings = onOpenBluetoothSettings,
                             onOpenDiagnosticsTest = onOpenDiagnosticsTest
                         )
@@ -350,21 +356,33 @@ private fun MasterSplitControlCard(
 
     val (badgeText, badgeColor, badgeBg, detailText) = when (status) {
         is SplitCompatibilityStatus.VerifiedSplitActive -> Quad(
-            "VERIFIED SPLIT ACTIVE",
+            "SPLIT ACTIVE (IN CALL)",
             semantic.verified,
             semantic.verifiedContainer,
-            "Calls routed to ${status.bluetoothName} • Media on ${status.mediaSinkName}"
+            "Call on ${status.bluetoothName} • Media stream targeting ${status.mediaSinkName}. If speaker is quiet, tap Unmute & Resume below or run the Live Test during your call."
+        )
+        is SplitCompatibilityStatus.ArmedForCall -> Quad(
+            "ARMED • SPEAKER FREE",
+            MaterialTheme.colorScheme.primary,
+            MaterialTheme.colorScheme.primaryContainer,
+            "Phone speaker (${status.mediaSinkName}) is unlocked for media right now. When a call starts, call audio will route to ${status.bluetoothName}."
         )
         is SplitCompatibilityStatus.ReadyForSplit -> Quad(
             "COMPATIBLE • READY",
             MaterialTheme.colorScheme.primary,
             MaterialTheme.colorScheme.primaryContainer,
-            "${status.bluetoothName} has HFP Calls without A2DP Media conflict. Toggle on to lock call routing."
+            "${status.bluetoothName} has HFP Calls without A2DP Media conflict. Toggle on to arm split audio."
         )
         is SplitCompatibilityStatus.A2dpMediaConflict -> Quad(
             "A2DP MEDIA CONFLICT",
             semantic.warning,
             semantic.warningContainer,
+            status.detail
+        )
+        is SplitCompatibilityStatus.OemHalRestricted -> Quad(
+            "OEM AUDIO HAL RESTRICTED",
+            semantic.danger,
+            semantic.dangerContainer,
             status.detail
         )
         is SplitCompatibilityStatus.NoBluetoothHeadset -> Quad(
@@ -388,8 +406,10 @@ private fun MasterSplitControlCard(
     }
 
     val switchEnabled = status is SplitCompatibilityStatus.VerifiedSplitActive ||
+        status is SplitCompatibilityStatus.ArmedForCall ||
         status is SplitCompatibilityStatus.ReadyForSplit ||
-        status is SplitCompatibilityStatus.A2dpMediaConflict
+        status is SplitCompatibilityStatus.A2dpMediaConflict ||
+        status is SplitCompatibilityStatus.OemHalRestricted
 
     Surface(
         modifier = Modifier
@@ -842,13 +862,15 @@ private fun CallAudioCard(
 private fun MediaAudioCard(
     routingState: AudioRoutingSnapshot,
     onMediaVolumeChange: (Int) -> Unit,
+    onUnmuteResumeMedia: () -> Unit,
+    onOpenVolumePanel: () -> Unit,
     onOpenBluetoothSettings: () -> Unit,
     onOpenDiagnosticsTest: () -> Unit
 ) {
     val semantic = LocalSplitSemanticColors.current
     val haptics = LocalHapticFeedback.current
     val mediaDevice = routingState.activeMediaOutputDevice
-    val isSpeakerActive = mediaDevice?.isBuiltInSpeaker == true
+    val isSpeakerActive = mediaDevice?.isBuiltInSpeaker == true && !routingState.oemHalBlockedMediaOnSpeaker
     val isA2dpConflict = routingState.compatibilityStatus is SplitCompatibilityStatus.A2dpMediaConflict
     val mediaPercent = ((routingState.mediaVolume.toFloat() / routingState.mediaMaxVolume.coerceAtLeast(1)) * 100)
         .roundToInt()
@@ -1040,9 +1062,17 @@ private fun MediaAudioCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = stringResource(R.string.media_volume_label),
+                        text = if (routingState.isMediaStreamMuted) {
+                            "${stringResource(R.string.media_volume_label)} (MUTED)"
+                        } else {
+                            stringResource(R.string.media_volume_label)
+                        },
                         style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = if (routingState.isMediaStreamMuted) {
+                            semantic.warning
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
                     )
                     Text(
                         text = "$mediaPercent% (${routingState.mediaVolume}/${routingState.mediaMaxVolume})",
@@ -1065,6 +1095,56 @@ private fun MediaAudioCard(
                 )
             }
 
+            // Real Speaker Media Recovery Actions: Unmute & Resume + System Output Panel
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onUnmuteResumeMedia()
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 44.dp)
+                        .testTag("media_unmute_resume_button"),
+                    shape = MaterialTheme.shapes.small,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "Unmute & Resume",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onOpenVolumePanel()
+                    },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 44.dp)
+                        .testTag("media_output_panel_button"),
+                    shape = MaterialTheme.shapes.small,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    border = BorderStroke(1.dp, semantic.cardBorder)
+                ) {
+                    Text(
+                        text = "Output Panel",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
+
             // Stream & Playback Footer
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1072,13 +1152,17 @@ private fun MediaAudioCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (routingState.activeMediaSessionsCount > 0) {
-                        "${routingState.activeMediaSessionsCount} active media stream(s)"
-                    } else {
-                        "Audio Mode: ${routingState.audioModeLabel}"
-                    },
+                    text = routingState.lastMeasuredMediaRoutedLabel?.let { "Measured: $it" }
+                        ?: if (routingState.activeMediaSessionsCount > 0) {
+                            "${routingState.activeMediaSessionsCount} active media stream(s)"
+                        } else {
+                            "Audio Mode: ${routingState.audioModeLabel}"
+                        },
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = "Verify Output →",

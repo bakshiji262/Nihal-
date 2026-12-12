@@ -83,6 +83,14 @@ object PermissionChecker {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 
+    fun createSystemVolumePanelIntent(): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Intent(Settings.Panel.ACTION_VOLUME)
+        } else {
+            Intent(Settings.ACTION_SOUND_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
     fun createDefaultAppsSettingsIntent(): Intent {
         return Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

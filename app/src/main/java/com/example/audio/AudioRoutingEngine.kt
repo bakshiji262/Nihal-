@@ -14,6 +14,8 @@ import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.example.model.AudioDeviceSummary
 import com.example.model.AudioOutputRoute
@@ -26,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -63,6 +66,8 @@ class AudioRoutingEngine(
     private var previousWasSpeakerphoneOn: Boolean = false
     private var hasSavedSnapshot: Boolean = false
     private var activeMediaPlaybackCount: Int = 0
+    private var lastMeasuredMediaRoutedLabel: String? = null
+    private var oemHalBlockedMediaOnSpeaker: Boolean = false
     private var started = false
     private var feasibilityJob: Job? = null
 
@@ -189,6 +194,13 @@ class AudioRoutingEngine(
         bluetoothMonitor.stop()
     }
 
+    fun isInCallOrCommunicationMode(): Boolean {
+        val mode = audioManager.mode
+        return mode == AudioManager.MODE_IN_CALL ||
+            mode == AudioManager.MODE_IN_COMMUNICATION ||
+            mode == AudioManager.MODE_RINGTONE
+    }
+
     fun refreshState(statusNote: String? = null) {
         val btProfile = bluetoothMonitor.profileState.value
         val outputDeviceInfos = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
@@ -242,19 +254,22 @@ class AudioRoutingEngine(
             )
         }
 
+        val inCallMode = isInCallOrCommunicationMode()
         val compatibility = evaluateCompatibility(
             btProfile = btProfile,
             btCommDevice = btCommDevice,
             isA2dpActiveForMedia = isA2dpActiveForMedia,
             activeCommSummary = activeCommSummary,
             builtInSpeaker = builtInSpeaker,
-            btName = resolvedBtSummary?.name ?: btCommDevice?.name
+            btName = resolvedBtSummary?.name ?: btCommDevice?.name,
+            inCallMode = inCallMode
         )
 
         val callVol = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(0)
         val callMax = runCatching { audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(7).coerceAtLeast(1)
         val mediaVol = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(0)
         val mediaMax = runCatching { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(15).coerceAtLeast(1)
+        val isMediaMuted = runCatching { audioManager.isStreamMute(AudioManager.STREAM_MUSIC) }.getOrDefault(false) || mediaVol == 0
         val isMuted = runCatching { audioManager.isMicrophoneMute }.getOrDefault(false)
         val mediaPlaying = runCatching { audioManager.isMusicActive }.getOrDefault(false) || activeMediaPlaybackCount > 0
 
@@ -270,11 +285,15 @@ class AudioRoutingEngine(
             callMaxVolume = callMax,
             mediaVolume = mediaVol,
             mediaMaxVolume = mediaMax,
+            isMediaStreamMuted = isMediaMuted,
             isMicrophoneMuted = isMuted,
             isMediaPlaying = mediaPlaying,
             activeMediaSessionsCount = activeMediaPlaybackCount,
             audioModeLabel = audioModeToLabel(audioManager.mode),
+            isInCallAudioMode = inCallMode,
             isBluetoothEnabled = btProfile.isAdapterEnabled,
+            lastMeasuredMediaRoutedLabel = lastMeasuredMediaRoutedLabel,
+            oemHalBlockedMediaOnSpeaker = oemHalBlockedMediaOnSpeaker,
             lastStatusNote = statusNote ?: _routingState.value.lastStatusNote
         )
     }
@@ -285,7 +304,8 @@ class AudioRoutingEngine(
         isA2dpActiveForMedia: Boolean,
         activeCommSummary: AudioDeviceSummary?,
         builtInSpeaker: AudioDeviceSummary?,
-        btName: String?
+        btName: String?,
+        inCallMode: Boolean
     ): SplitCompatibilityStatus {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             return SplitCompatibilityStatus.ApiUnsupported(
@@ -304,25 +324,44 @@ class AudioRoutingEngine(
         if (isA2dpActiveForMedia) {
             return SplitCompatibilityStatus.A2dpMediaConflict(
                 bluetoothName = displayBtName,
-                detail = "Media Audio (A2DP) is still assigned to $displayBtName. Disable Media Audio for this headset in Bluetooth settings so media plays on the phone speaker while calls stay on Bluetooth."
+                detail = "Media Audio (A2DP) is still enabled on $displayBtName. Open Bluetooth settings -> tap your earbuds -> turn Media audio OFF while keeping Phone calls ON."
             )
         }
 
-        val commLockedToBt = activeCommSummary != null && isBluetoothCommType(activeCommSummary.type)
-        return if (isSplitRequested && commLockedToBt) {
-            SplitCompatibilityStatus.VerifiedSplitActive(
+        if (oemHalBlockedMediaOnSpeaker) {
+            return SplitCompatibilityStatus.OemHalRestricted(
+                bluetoothName = displayBtName,
+                detail = "Hardware test detected that this device's audio HAL blocks or redirects speaker media while a Bluetooth call channel is open. Some Vivo/Android ROMs restrict simultaneous cellular call + speaker media at the system DSP level."
+            )
+        }
+
+        val commOnBt = activeCommSummary != null && isBluetoothCommType(activeCommSummary.type)
+        return when {
+            isSplitRequested && inCallMode && commOnBt -> SplitCompatibilityStatus.VerifiedSplitActive(
                 bluetoothName = displayBtName,
                 mediaSinkName = mediaSinkName
             )
-        } else {
-            SplitCompatibilityStatus.ReadyForSplit(
+            isSplitRequested && !inCallMode -> SplitCompatibilityStatus.ArmedForCall(
+                bluetoothName = displayBtName,
+                mediaSinkName = mediaSinkName
+            )
+            else -> SplitCompatibilityStatus.ReadyForSplit(
                 bluetoothName = displayBtName,
                 mediaSinkName = mediaSinkName
             )
         }
     }
 
-    fun enableSplitAudio(): RoutingActionResult {
+    /**
+     * Enables Split Audio safely without hijacking BT SCO during MODE_NORMAL.
+     *
+     * Holding setCommunicationDevice(btSco) outside an active call opens a Bluetooth SCO link
+     * which causes Android/Vivo HALs to silence the phone loudspeaker or redirect media into mono SCO.
+     * Therefore:
+     * - When IDLE (MODE_NORMAL): arm Split Audio and release any stray communication lock so speaker media plays freely.
+     * - When IN CALL: ensure call audio is on Bluetooth (without clobbering Telecom if already on BT) and unmute STREAM_MUSIC.
+     */
+    fun enableSplitAudio(isCallActive: Boolean = isInCallOrCommunicationMode()): RoutingActionResult {
         bluetoothMonitor.refresh()
         refreshState()
 
@@ -349,25 +388,95 @@ class AudioRoutingEngine(
         snapshotPreviousAudioIfNeeded()
         isSplitRequested = true
 
-        val applied = runCatching { audioManager.setCommunicationDevice(btComm) }.getOrDefault(false)
-        refreshState(
-            if (applied) {
-                val hasA2dp = bluetoothMonitor.profileState.value.a2dpConnected ||
-                    audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                        .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
-                if (hasA2dp) {
-                    "Call routed to ${btComm.productName}. Disable Media Audio (A2DP) in Bluetooth settings to send media to the phone speaker."
-                } else {
-                    "Split Audio active: calls on ${btComm.productName}, media on phone speaker."
-                }
+        val hasA2dp = bluetoothMonitor.profileState.value.a2dpConnected ||
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+
+        // Ensure media stream is unmuted so phone speaker is never left silently muted
+        unmuteMediaStreamIfMuted(ensureAudibleLevel = false)
+
+        if (!isCallActive) {
+            // CRITICAL: Never hold BT SCO open when no call is active, or Android silences speaker media!
+            runCatching { audioManager.clearCommunicationDevice() }
+            val msg = if (hasA2dp) {
+                "Split Audio armed. Turn OFF Media Audio (A2DP) for ${btComm.productName} in Bluetooth settings so media uses the phone speaker."
             } else {
-                "Android declined setCommunicationDevice(). Check Bluetooth headset connection or OEM audio restrictions."
+                "Split Audio armed: phone speaker is active for media now, and calls will route to ${btComm.productName}."
             }
-        )
-        return RoutingActionResult(
-            success = applied,
-            message = _routingState.value.lastStatusNote ?: ""
-        )
+            refreshState(msg)
+            return RoutingActionResult(true, msg)
+        }
+
+        // During an active call: only call setCommunicationDevice if Telecom isn't already on BT
+        val currentComm = runCatching { audioManager.communicationDevice }.getOrNull()
+        val alreadyOnBt = currentComm != null && isBluetoothCommType(currentComm.type)
+        val applied = if (alreadyOnBt) {
+            true
+        } else {
+            runCatching { audioManager.setCommunicationDevice(btComm) }.getOrDefault(false)
+        }
+
+        val msg = when {
+            !applied -> "Android declined setCommunicationDevice(). Check Bluetooth connection or enable Full Dialer Mode."
+            hasA2dp -> "Call on ${btComm.productName}, but Media Audio (A2DP) is still ON. Disable Media Audio in BT settings for speaker playback."
+            else -> "Split Audio active: call on ${btComm.productName}, media stream unmuted for phone speaker. Tap Resume Media if your player paused."
+        }
+        refreshState(msg)
+        return RoutingActionResult(applied, msg)
+    }
+
+    /**
+     * Explicitly unmutes STREAM_MUSIC, clears any stray BT SCO lock when idle,
+     * raises volume if stuck at 0, and dispatches MEDIA_PLAY so players paused
+     * by Telecom's transient audio focus resume on the phone speaker.
+     */
+    fun unmuteAndResumeMedia(): RoutingActionResult {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !isInCallOrCommunicationMode()) {
+            // Release any accidental SCO communication lock so speaker media isn't suppressed
+            runCatching { audioManager.clearCommunicationDevice() }
+        }
+
+        unmuteMediaStreamIfMuted(ensureAudibleLevel = true)
+
+        // Dispatch standard PLAY media key so YouTube/Instagram/Spotify resume after Telecom focus pause
+        val now = SystemClock.uptimeMillis()
+        runCatching {
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, 0))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY, 0))
+        }
+
+        val hasA2dp = bluetoothMonitor.profileState.value.a2dpConnected ||
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+
+        val msg = when {
+            hasA2dp -> "Media unmuted & play sent, but Bluetooth A2DP is still active — turn off Media Audio on earbuds to hear it on the phone speaker."
+            isInCallOrCommunicationMode() -> "Media unmuted & Play signal sent for phone speaker. If still silent during a cellular call, run the Live Dual-Stream Test during the call to check if your phone's Audio HAL blocks speaker media in call mode."
+            else -> "Media stream unmuted and playback resumed on phone speaker."
+        }
+        refreshState(msg)
+        return RoutingActionResult(true, msg)
+    }
+
+    private fun unmuteMediaStreamIfMuted(ensureAudibleLevel: Boolean) {
+        runCatching {
+            audioManager.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.ADJUST_UNMUTE,
+                0
+            )
+            if (ensureAudibleLevel) {
+                val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                if (current == 0) {
+                    audioManager.setStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        (max * 0.45f).toInt().coerceAtLeast(1),
+                        0
+                    )
+                }
+            }
+        }
     }
 
     fun disableSplitAudio(restorePrevious: Boolean): RoutingActionResult {
@@ -459,7 +568,7 @@ class AudioRoutingEngine(
     fun restorePreviousRouting() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val prevId = previousCommunicationDeviceId
-            if (hasSavedSnapshot && prevId != null) {
+            if (hasSavedSnapshot && prevId != null && isInCallOrCommunicationMode()) {
                 val match = runCatching {
                     audioManager.availableCommunicationDevices.firstOrNull { it.id == prevId }
                 }.getOrNull()
@@ -490,7 +599,12 @@ class AudioRoutingEngine(
     fun setMediaVolume(volume: Int) {
         val max = runCatching { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(15)
         val clamped = volume.coerceIn(0, max)
-        runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0) }
+        runCatching {
+            if (clamped > 0) {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            }
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0)
+        }
         refreshState()
     }
 
@@ -502,23 +616,37 @@ class AudioRoutingEngine(
     fun analyzeAudioFocusRestrictions(): String {
         val mode = audioModeToLabel(audioManager.mode)
         val a2dp = bluetoothMonitor.profileState.value.a2dpConnected
+        val mediaMuted = runCatching { audioManager.isStreamMute(AudioManager.STREAM_MUSIC) }.getOrDefault(false)
         return buildString {
-            append("Current Audio Mode: $mode. ")
-            append("During cellular calls, Android enforces AUDIOFOCUS_GAIN_TRANSIENT for Telecom, which may pause or duck some media players (such as YouTube) until playback is resumed manually. ")
+            append("Audio Mode: $mode. ")
+            if (mediaMuted) {
+                append("STREAM_MUSIC is currently MUTED by the system. ")
+            }
+            append("During cellular calls (MODE_IN_CALL), Telecom requests transient audio focus (pausing apps like YouTube/Spotify until resumed) AND many Android/Vivo audio HALs lock DSP output to a single route (routing media into BT SCO or silencing the phone speaker even when A2DP is off). ")
             if (a2dp) {
-                append("A2DP Media Audio is currently active on Bluetooth, so Android routes media streams to the headset rather than the phone speaker.")
+                append("Bluetooth A2DP is currently ON, so media is routed to your earbuds.")
             } else {
-                append("Bluetooth A2DP is inactive, allowing media apps that support background playback to output directly to the phone loudspeaker.")
+                append("Bluetooth A2DP is OFF. Run the Live Dual-Stream Test during an active call to measure the real hardware AudioTrack.routedDevice.")
             }
         }
     }
 
+    /**
+     * Real simultaneous dual-stream hardware test that reads AudioTrack.routedDevice
+     * directly from Android's AudioFlinger instead of guessing!
+     * Always clears any temporary communication device lock in finally{} so speaker media is never broken afterwards.
+     */
     fun runLiveFeasibilityTest() {
         feasibilityJob?.cancel()
         feasibilityJob = engineScope.launch {
+            val wasInCall = isInCallOrCommunicationMode()
+            var appliedTemporaryBtComm = false
             try {
                 refreshState()
-                val snapshot = _routingState.value
+                unmuteMediaStreamIfMuted(ensureAudibleLevel = true)
+
+                val allOutputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
+                val speakerDevice = allOutputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 val btComm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     runCatching { audioManager.availableCommunicationDevices }.getOrDefault(emptyList())
                         .firstOrNull { isBluetoothCommType(it.type) }
@@ -526,54 +654,83 @@ class AudioRoutingEngine(
                     null
                 }
 
-                val targetCommLabel = btComm?.productName?.toString()?.takeIf { it.isNotBlank() }
-                    ?: snapshot.activeCommunicationDevice?.name
-                    ?: "Default Call Output"
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && btComm != null) {
-                    runCatching { audioManager.setCommunicationDevice(btComm) }
+                // Only temporarily select BT comm if not already in a real call
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && btComm != null && !wasInCall) {
+                    appliedTemporaryBtComm = runCatching {
+                        audioManager.setCommunicationDevice(btComm)
+                    }.getOrDefault(false)
+                    delay(250)
                 }
 
-                _feasibilityTestState.value = FeasibilityTestState.PlayingCallTone(targetCommLabel)
-                playSineTone(
-                    frequencyHz = 440.0,
-                    durationMs = 550,
-                    usage = AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                    contentType = AudioAttributes.CONTENT_TYPE_SPEECH
+                _feasibilityTestState.value = FeasibilityTestState.RunningSimultaneousTest(
+                    if (wasInCall) {
+                        "Testing real media speaker routing DURING your active call..."
+                    } else {
+                        "Playing simultaneous 440Hz Call tone (BT) + 660Hz Media tone (Speaker)..."
+                    }
                 )
 
-                delay(280)
-                refreshState()
+                // Run BOTH streams simultaneously and read the REAL AudioTrack.routedDevice!
+                val callDeferred = async {
+                    playAndMeasureRoutedDevice(
+                        frequencyHz = 440.0,
+                        durationMs = 900,
+                        usage = AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                        contentType = AudioAttributes.CONTENT_TYPE_SPEECH,
+                        preferredDevice = btComm
+                    )
+                }
 
-                val observedComm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    runCatching { audioManager.communicationDevice }
-                        .getOrNull()
-                        ?.let { "${it.productName} (${deviceTypeLabel(it.type)})" }
-                        ?: targetCommLabel
+                // Slight stagger so user clearly hears Tone 1 (low 440Hz) then Tone 2 (high 660Hz) overlapping
+                delay(220)
+
+                val defaultMediaDeferred = async {
+                    playAndMeasureRoutedDevice(
+                        frequencyHz = 660.0,
+                        durationMs = 950,
+                        usage = AudioAttributes.USAGE_MEDIA,
+                        contentType = AudioAttributes.CONTENT_TYPE_MUSIC,
+                        preferredDevice = null // Exact routing path used by YouTube, Instagram, music apps
+                    )
+                }
+
+                val callRouted = callDeferred.await()
+                val defaultMediaRouted = defaultMediaDeferred.await()
+
+                // Also probe explicit setPreferredDevice(speaker) if default media didn't hit the speaker
+                val explicitSpeakerRouted = if (defaultMediaRouted?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER && speakerDevice != null) {
+                    _feasibilityTestState.value = FeasibilityTestState.RunningSimultaneousTest(
+                        "Default media went to ${describeDevice(defaultMediaRouted)}. Probing direct Speaker target..."
+                    )
+                    delay(120)
+                    playAndMeasureRoutedDevice(
+                        frequencyHz = 780.0,
+                        durationMs = 700,
+                        usage = AudioAttributes.USAGE_MEDIA,
+                        contentType = AudioAttributes.CONTENT_TYPE_MUSIC,
+                        preferredDevice = speakerDevice
+                    )
                 } else {
-                    targetCommLabel
+                    null
                 }
-
-                val observedMedia = _routingState.value.activeMediaOutputDevice?.let {
-                    "${it.name} (${it.typeLabel})"
-                } ?: "Phone Speaker"
-
-                _feasibilityTestState.value = FeasibilityTestState.PlayingMediaTone(observedMedia)
-                playSineTone(
-                    frequencyHz = 660.0,
-                    durationMs = 600,
-                    usage = AudioAttributes.USAGE_MEDIA,
-                    contentType = AudioAttributes.CONTENT_TYPE_MUSIC
-                )
 
                 val a2dpConflict = bluetoothMonitor.profileState.value.a2dpConnected ||
-                    audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                        .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+                    allOutputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+
+                val halForcedMediaToBt = defaultMediaRouted != null &&
+                    isBluetoothType(defaultMediaRouted.type) &&
+                    !a2dpConflict
+
+                lastMeasuredMediaRoutedLabel = describeDevice(defaultMediaRouted)
+                oemHalBlockedMediaOnSpeaker = halForcedMediaToBt
 
                 _feasibilityTestState.value = FeasibilityTestState.AwaitingUserVerification(
-                    observedCommDevice = observedComm,
-                    observedMediaSink = observedMedia,
-                    a2dpConflictDetected = a2dpConflict
+                    actualCallRoutedDevice = describeDevice(callRouted),
+                    actualMediaRoutedDevice = describeDevice(defaultMediaRouted),
+                    explicitSpeakerRoutedDevice = explicitSpeakerRouted?.let { describeDevice(it) },
+                    halForcedMediaToBluetooth = halForcedMediaToBt,
+                    a2dpConflictDetected = a2dpConflict,
+                    inCallModeDuringTest = wasInCall
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -581,33 +738,52 @@ class AudioRoutingEngine(
                 _feasibilityTestState.value = FeasibilityTestState.Error(
                     e.message ?: "Unable to run audio hardware test."
                 )
+            } finally {
+                // CRITICAL: Always release temporary BT SCO lock after test if not in a real call!
+                if (appliedTemporaryBtComm && !wasInCall && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching { audioManager.clearCommunicationDevice() }
+                }
+                refreshState()
             }
         }
     }
 
     fun recordFeasibilityUserResult(heardSeparated: Boolean) {
-        _feasibilityTestState.value = if (heardSeparated) {
-            FeasibilityTestState.VerifiedSeparated(
-                "Hardware split confirmed: Call tone played in Bluetooth earbuds while Media tone played on the phone loudspeaker."
+        val current = _feasibilityTestState.value as? FeasibilityTestState.AwaitingUserVerification
+        if (heardSeparated) {
+            oemHalBlockedMediaOnSpeaker = false
+            _feasibilityTestState.value = FeasibilityTestState.VerifiedSeparated(
+                "Hardware split verified: Call tone played in Bluetooth earbuds (${current?.actualCallRoutedDevice ?: "BT"}) while Media tone played on the phone loudspeaker (${current?.actualMediaRoutedDevice ?: "Speaker"})."
             )
         } else {
-            FeasibilityTestState.ConflictObserved(
-                "Both streams played on the same output. Open Bluetooth device settings and disable Media Audio (A2DP) on your earbuds while keeping Phone Calls enabled."
+            val isHalLimit = current != null && !current.a2dpConflictDetected
+            oemHalBlockedMediaOnSpeaker = isHalLimit
+            _feasibilityTestState.value = FeasibilityTestState.ConflictObserved(
+                summary = if (current?.a2dpConflictDetected == true) {
+                    "Media Audio (A2DP) is still enabled on your earbuds. Open Bluetooth settings -> earbuds -> turn OFF Media audio, then re-test."
+                } else {
+                    "OEM Audio HAL Limitation confirmed: Even with A2DP OFF, this phone's audio hardware routed or silenced speaker media (${current?.actualMediaRoutedDevice ?: "Unknown"}) while the Bluetooth call channel was active. On Vivo / Android ROMs without system Separate App Sound, Android's low-level audio mixer does not permit independent loudspeaker media during an active Bluetooth cellular call without OEM/root support."
+                },
+                isOemHalLimitation = isHalLimit
             )
         }
+        refreshState()
     }
 
     fun resetFeasibilityTest() {
         feasibilityJob?.cancel()
+        oemHalBlockedMediaOnSpeaker = false
         _feasibilityTestState.value = FeasibilityTestState.Idle
+        refreshState()
     }
 
-    private suspend fun playSineTone(
+    private suspend fun playAndMeasureRoutedDevice(
         frequencyHz: Double,
         durationMs: Int,
         usage: Int,
-        contentType: Int
-    ) = withContext(Dispatchers.Default) {
+        contentType: Int,
+        preferredDevice: AudioDeviceInfo?
+    ): AudioDeviceInfo? = withContext(Dispatchers.Default) {
         val sampleRate = 24000
         val numSamples = (sampleRate * durationMs) / 1000
         val samples = ShortArray(numSamples)
@@ -620,7 +796,7 @@ class AudioRoutingEngine(
                 else -> 1.0
             }
             val angle = 2.0 * PI * i * frequencyHz / sampleRate
-            samples[i] = (sin(angle) * envelope * 11000.0).toInt().toShort()
+            samples[i] = (sin(angle) * envelope * 14000.0).toInt().toShort()
         }
 
         val attributes = AudioAttributes.Builder()
@@ -647,13 +823,37 @@ class AudioRoutingEngine(
             .setTransferMode(AudioTrack.MODE_STATIC)
             .build()
 
+        var observedRoutedDevice: AudioDeviceInfo? = null
         try {
+            if (preferredDevice != null) {
+                track.preferredDevice = preferredDevice
+            }
             track.write(samples, 0, samples.size)
             track.play()
-            delay(durationMs.toLong() + 80L)
+            // Wait briefly for AudioFlinger to finalize hardware routing, then read real routedDevice
+            delay(180L)
+            observedRoutedDevice = runCatching { track.routedDevice }.getOrNull()
+            val remaining = (durationMs.toLong() - 180L + 60L).coerceAtLeast(50L)
+            delay(remaining)
+            if (observedRoutedDevice == null) {
+                observedRoutedDevice = runCatching { track.routedDevice }.getOrNull()
+            }
             runCatching { track.stop() }
         } finally {
             runCatching { track.release() }
+        }
+        observedRoutedDevice
+    }
+
+    private fun describeDevice(device: AudioDeviceInfo?): String {
+        if (device == null) return "Unknown / Muted"
+        val name = device.productName?.toString()?.trim().orEmpty()
+        val typeStr = deviceTypeLabel(device.type)
+        return when {
+            device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Phone Loudspeaker ($typeStr)"
+            device.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "Phone Earpiece ($typeStr)"
+            name.isNotEmpty() -> "$name ($typeStr)"
+            else -> typeStr
         }
     }
 
@@ -728,7 +928,7 @@ class AudioRoutingEngine(
         }
 
         fun deviceTypeLabel(type: Int): String = when (type) {
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth HFP (Calls)"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth HFP/SCO"
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP (Media)"
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Built-in Speaker"
             AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "Built-in Earpiece"

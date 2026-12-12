@@ -116,9 +116,11 @@ fun DiagnosticsScreen(
             item {
                 val (verdictColor, verdictBg) = when (report.compatibilityStatus) {
                     is SplitCompatibilityStatus.VerifiedSplitActive -> semantic.verified to semantic.verifiedContainer
+                    is SplitCompatibilityStatus.ArmedForCall,
                     is SplitCompatibilityStatus.ReadyForSplit -> MaterialTheme.colorScheme.primary to MaterialTheme.colorScheme.primaryContainer
                     is SplitCompatibilityStatus.A2dpMediaConflict,
                     is SplitCompatibilityStatus.PermissionRequired -> semantic.warning to semantic.warningContainer
+                    is SplitCompatibilityStatus.OemHalRestricted,
                     is SplitCompatibilityStatus.ApiUnsupported -> semantic.danger to semantic.dangerContainer
                     SplitCompatibilityStatus.NoBluetoothHeadset -> MaterialTheme.colorScheme.onSurfaceVariant to MaterialTheme.colorScheme.surfaceVariant
                 }
@@ -141,6 +143,7 @@ fun DiagnosticsScreen(
                         ) {
                             Icon(
                                 imageVector = if (report.compatibilityStatus is SplitCompatibilityStatus.VerifiedSplitActive ||
+                                    report.compatibilityStatus is SplitCompatibilityStatus.ArmedForCall ||
                                     report.compatibilityStatus is SplitCompatibilityStatus.ReadyForSplit
                                 ) {
                                     Icons.Filled.CheckCircle
@@ -447,6 +450,11 @@ private fun FeasibilityTestCard(
 
             when (state) {
                 FeasibilityTestState.Idle -> {
+                    Text(
+                        text = "Tip: Run this test once while idle and once DURING an active cellular call to inspect the real AudioTrack.routedDevice on your hardware.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Button(
                         onClick = onRunTest,
                         modifier = Modifier
@@ -455,32 +463,18 @@ private fun FeasibilityTestCard(
                             .testTag("start_feasibility_test_button"),
                         shape = MaterialTheme.shapes.medium
                     ) {
-                        Text("Run Live Dual-Stream Test")
+                        Text("Run Simultaneous Dual-Stream Test")
                     }
                 }
 
-                is FeasibilityTestState.PlayingCallTone -> {
+                is FeasibilityTestState.RunningSimultaneousTest -> {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                         Text(
-                            text = "Step 1/2: Playing 440Hz Call tone → ${state.targetDevice}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-
-                is FeasibilityTestState.PlayingMediaTone -> {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Text(
-                            text = "Step 2/2: Playing 660Hz Media tone → ${state.observedMediaSink}",
+                            text = state.stepDescription,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -490,26 +484,51 @@ private fun FeasibilityTestCard(
                 is FeasibilityTestState.AwaitingUserVerification -> {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        border = BorderStroke(1.dp, semantic.cardBorder)
+                        color = if (state.halForcedMediaToBluetooth) {
+                            semantic.dangerContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.halForcedMediaToBluetooth) semantic.danger else semantic.cardBorder
+                        )
                     ) {
                         Column(
                             modifier = Modifier.padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "Observed Call Endpoint: ${state.observedCommDevice}",
+                                text = "Measured Call Track Output: ${state.actualCallRoutedDevice}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Observed Media Output: ${state.observedMediaSink}",
+                                text = "Measured Media Track Output: ${state.actualMediaRoutedDevice}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = if (state.halForcedMediaToBluetooth) {
+                                    semantic.danger
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                }
                             )
-                            Spacer(modifier = Modifier.height(4.dp))
+                            state.explicitSpeakerRoutedDevice?.let { explicit ->
+                                Text(
+                                    text = "Direct Speaker Probe Output: $explicit",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (state.halForcedMediaToBluetooth) {
+                                Text(
+                                    text = "Hardware Warning: Even with A2DP OFF, Android AudioFlinger routed the Media track to Bluetooth while the call channel was open. This indicates an OS/OEM Audio HAL restriction on simultaneous speaker media.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = semantic.danger
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = "Did Tone 1 play in your Bluetooth earbuds and Tone 2 on your phone speaker?",
+                                text = "Did you hear Tone 1 (440Hz) in your Bluetooth earbuds and Tone 2 (660Hz) clearly on your phone speaker?",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -539,7 +558,7 @@ private fun FeasibilityTestCard(
                             shape = MaterialTheme.shapes.small,
                             border = BorderStroke(1.dp, semantic.warning)
                         ) {
-                            Text("No, Same Output", color = semantic.warning)
+                            Text("No Speaker Sound", color = semantic.warning)
                         }
                     }
                 }
@@ -568,7 +587,11 @@ private fun FeasibilityTestCard(
                 is FeasibilityTestState.ConflictObserved -> {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = semantic.warningContainer
+                        color = if (state.isOemHalLimitation) {
+                            semantic.dangerContainer
+                        } else {
+                            semantic.warningContainer
+                        }
                     ) {
                         Text(
                             text = state.summary,

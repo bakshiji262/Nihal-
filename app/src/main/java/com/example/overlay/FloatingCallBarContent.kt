@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PhoneInTalk
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.UnfoldLess
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
@@ -84,6 +85,7 @@ fun FloatingCallBarContent(
     onToggleMute: () -> Unit,
     onSelectRoute: (AudioOutputRoute) -> Unit,
     onToggleSplit: () -> Unit,
+    onUnmuteResumeMedia: () -> Unit,
     onEndCall: () -> Unit,
     onDismissPrivacyAlert: () -> Unit,
     onClosePreview: () -> Unit
@@ -107,7 +109,8 @@ fun FloatingCallBarContent(
     }
 
     val statusDotColor = when {
-        callState.privacyAlertActive -> semantic.danger
+        callState.privacyAlertActive ||
+            routingState.compatibilityStatus is SplitCompatibilityStatus.OemHalRestricted -> semantic.danger
         routingState.compatibilityStatus is SplitCompatibilityStatus.VerifiedSplitActive -> semantic.verified
         routingState.compatibilityStatus is SplitCompatibilityStatus.A2dpMediaConflict -> semantic.warning
         else -> MaterialTheme.colorScheme.primary
@@ -115,7 +118,9 @@ fun FloatingCallBarContent(
 
     val splitBadgeLabel = when (routingState.compatibilityStatus) {
         is SplitCompatibilityStatus.VerifiedSplitActive -> "SPLIT ON"
+        is SplitCompatibilityStatus.ArmedForCall -> "ARMED"
         is SplitCompatibilityStatus.A2dpMediaConflict -> "A2DP MIX"
+        is SplitCompatibilityStatus.OemHalRestricted -> "HAL LIMIT"
         is SplitCompatibilityStatus.ReadyForSplit -> "READY"
         else -> "SINGLE"
     }
@@ -402,14 +407,14 @@ fun FloatingCallBarContent(
                         FloatingActionTile(
                             modifier = Modifier
                                 .weight(1f)
-                                .testTag("floating_split_button"),
-                            icon = Icons.Filled.Bluetooth,
-                            label = if (routingState.isSplitRequested) "Split On" else "Split",
-                            highlighted = routingState.isSplitRequested,
-                            highlightColor = statusDotColor,
+                                .testTag("floating_resume_media_button"),
+                            icon = Icons.Filled.PlayArrow,
+                            label = "Media",
+                            highlighted = routingState.isMediaStreamMuted,
+                            highlightColor = semantic.warning,
                             onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onToggleSplit()
+                                onUnmuteResumeMedia()
                             }
                         )
 

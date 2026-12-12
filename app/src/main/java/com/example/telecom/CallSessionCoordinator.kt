@@ -331,11 +331,12 @@ class CallSessionCoordinator(
     }
 
     private fun applyAutoSplitOnCallStart() {
-        if (!_preferences.value.autoEnableOnCall) return
+        val armedByUser = audioEngine.routingState.value.isSplitRequested
+        if (!_preferences.value.autoEnableOnCall && !armedByUser) return
         val btAvailable = audioEngine.routingState.value.availableCommunicationDevices
             .any { AudioRoutingEngine.isBluetoothCommType(it.type) }
         if (btAvailable) {
-            val result = audioEngine.enableSplitAudio()
+            val result = audioEngine.enableSplitAudio(isCallActive = true)
             if (result.success) {
                 autoEnabledForCurrentCall = true
                 inCallBridge?.setCallAudioRoute(AudioOutputRoute.BLUETOOTH)
@@ -383,6 +384,10 @@ class CallSessionCoordinator(
             success = true,
             message = if (nextMuted) "Microphone muted." else "Microphone unmuted."
         )
+    }
+
+    fun unmuteAndResumeMedia(): RoutingActionResult {
+        return audioEngine.unmuteAndResumeMedia()
     }
 
     fun switchCallOutput(route: AudioOutputRoute): RoutingActionResult {

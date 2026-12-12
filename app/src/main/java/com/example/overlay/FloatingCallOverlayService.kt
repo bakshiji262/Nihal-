@@ -255,9 +255,10 @@ class FloatingCallOverlayService : Service() {
                             if (routingState.isSplitRequested) {
                                 app.audioRoutingEngine.disableSplitAudio(prefs.restoreAudioOnCallEnd)
                             } else {
-                                app.audioRoutingEngine.enableSplitAudio()
+                                app.audioRoutingEngine.enableSplitAudio(isCallActive = callState.isCallOngoing)
                             }
                         },
+                        onUnmuteResumeMedia = { app.callCoordinator.unmuteAndResumeMedia() },
                         onEndCall = { app.callCoordinator.endActiveCall() },
                         onDismissPrivacyAlert = { app.callCoordinator.dismissPrivacyAlert() },
                         onClosePreview = {

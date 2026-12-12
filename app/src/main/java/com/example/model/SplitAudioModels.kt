@@ -50,12 +50,22 @@ sealed interface SplitCompatibilityStatus {
         val mediaSinkName: String
     ) : SplitCompatibilityStatus
 
+    data class ArmedForCall(
+        val bluetoothName: String,
+        val mediaSinkName: String
+    ) : SplitCompatibilityStatus
+
     data class ReadyForSplit(
         val bluetoothName: String,
         val mediaSinkName: String
     ) : SplitCompatibilityStatus
 
     data class A2dpMediaConflict(
+        val bluetoothName: String,
+        val detail: String
+    ) : SplitCompatibilityStatus
+
+    data class OemHalRestricted(
         val bluetoothName: String,
         val detail: String
     ) : SplitCompatibilityStatus
@@ -73,15 +83,20 @@ sealed interface SplitCompatibilityStatus {
 
 sealed interface FeasibilityTestState {
     data object Idle : FeasibilityTestState
-    data class PlayingCallTone(val targetDevice: String) : FeasibilityTestState
-    data class PlayingMediaTone(val observedMediaSink: String) : FeasibilityTestState
+    data class RunningSimultaneousTest(val stepDescription: String) : FeasibilityTestState
     data class AwaitingUserVerification(
-        val observedCommDevice: String,
-        val observedMediaSink: String,
-        val a2dpConflictDetected: Boolean
+        val actualCallRoutedDevice: String,
+        val actualMediaRoutedDevice: String,
+        val explicitSpeakerRoutedDevice: String?,
+        val halForcedMediaToBluetooth: Boolean,
+        val a2dpConflictDetected: Boolean,
+        val inCallModeDuringTest: Boolean
     ) : FeasibilityTestState
     data class VerifiedSeparated(val summary: String) : FeasibilityTestState
-    data class ConflictObserved(val summary: String) : FeasibilityTestState
+    data class ConflictObserved(
+        val summary: String,
+        val isOemHalLimitation: Boolean = false
+    ) : FeasibilityTestState
     data class Error(val message: String) : FeasibilityTestState
 }
 
@@ -102,11 +117,15 @@ data class AudioRoutingSnapshot(
     val callMaxVolume: Int = 7,
     val mediaVolume: Int = 0,
     val mediaMaxVolume: Int = 15,
+    val isMediaStreamMuted: Boolean = false,
     val isMicrophoneMuted: Boolean = false,
     val isMediaPlaying: Boolean = false,
     val activeMediaSessionsCount: Int = 0,
     val audioModeLabel: String = "Normal",
+    val isInCallAudioMode: Boolean = false,
     val isBluetoothEnabled: Boolean = false,
+    val lastMeasuredMediaRoutedLabel: String? = null,
+    val oemHalBlockedMediaOnSpeaker: Boolean = false,
     val lastStatusNote: String? = null
 )
 

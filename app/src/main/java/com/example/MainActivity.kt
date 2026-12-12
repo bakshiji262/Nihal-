@@ -204,6 +204,10 @@ private fun SplitAudioRoot(viewModel: SplitAudioViewModel) {
         runCatching { context.startActivity(PermissionChecker.createBluetoothSettingsIntent()) }
     }
 
+    val openVolumePanel: () -> Unit = {
+        runCatching { context.startActivity(PermissionChecker.createSystemVolumePanelIntent()) }
+    }
+
     val requestDefaultDialerRole: () -> Unit = {
         val intent = PermissionChecker.createDefaultDialerRoleIntent(context)
         if (intent != null) {
@@ -366,6 +370,8 @@ private fun SplitAudioRoot(viewModel: SplitAudioViewModel) {
                                 onDismissPrivacyAlert = viewModel::dismissPrivacyAlert,
                                 onRequestBluetoothPermission = requestBluetoothPermission,
                                 onOpenBluetoothSettings = openBluetoothSettings,
+                                onOpenVolumePanel = openVolumePanel,
+                                onUnmuteResumeMedia = viewModel::unmuteAndResumeMedia,
                                 onOpenDiagnosticsTest = {
                                     navigateToTab(ROUTE_DIAGNOSTICS)
                                 },

@@ -77,10 +77,19 @@ class SplitAudioViewModel(application: Application) : AndroidViewModel(applicati
 
     fun toggleSplitAudio(enable: Boolean) {
         val result = if (enable) {
-            audioEngine.enableSplitAudio()
+            audioEngine.enableSplitAudio(
+                isCallActive = callState.value.isCallOngoing || audioEngine.isInCallOrCommunicationMode()
+            )
         } else {
             audioEngine.disableSplitAudio(restorePrevious = preferences.value.restoreAudioOnCallEnd)
         }
+        if (result.message.isNotBlank()) {
+            _statusBannerMessage.value = result.message
+        }
+    }
+
+    fun unmuteAndResumeMedia() {
+        val result = callCoordinator.unmuteAndResumeMedia()
         if (result.message.isNotBlank()) {
             _statusBannerMessage.value = result.message
         }
@@ -185,15 +194,22 @@ class SplitAudioViewModel(application: Application) : AndroidViewModel(applicati
 
         val (verdict, explanation) = when (val status = routing.compatibilityStatus) {
             is SplitCompatibilityStatus.VerifiedSplitActive -> {
-                "Verified — Split Audio Active" to
-                    "Communication audio is locked to ${status.bluetoothName} while multimedia audio outputs to ${status.mediaSinkName}."
+                "Split Active (In Call)" to
+                    "Call audio is on ${status.bluetoothName} while A2DP is off for ${status.mediaSinkName}. Run the Live Dual-Stream Test during your call to confirm whether your phone's Audio HAL permits simultaneous speaker output."
+            }
+            is SplitCompatibilityStatus.ArmedForCall -> {
+                "Armed — Speaker Active for Media" to
+                    "Phone speaker (${status.mediaSinkName}) is free for media now (BT SCO not held while idle). Calls will route to ${status.bluetoothName}."
             }
             is SplitCompatibilityStatus.ReadyForSplit -> {
-                "Compatible — Ready to Enable" to
-                    "${status.bluetoothName} is connected for Phone Calls without claiming A2DP Media Audio. Media will output on ${status.mediaSinkName}."
+                "Compatible — Ready to Arm" to
+                    "${status.bluetoothName} is connected for Phone Calls without claiming A2DP Media Audio. Media outputs to ${status.mediaSinkName}."
             }
             is SplitCompatibilityStatus.A2dpMediaConflict -> {
                 "Partial — A2DP Media Conflict" to status.detail
+            }
+            is SplitCompatibilityStatus.OemHalRestricted -> {
+                "Restricted — OEM Audio HAL Limitation" to status.detail
             }
             is SplitCompatibilityStatus.NoBluetoothHeadset -> {
                 "Waiting for Bluetooth Headset" to
