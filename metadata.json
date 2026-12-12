@@ -1,0 +1,6 @@
+{
+  "name": "SplitAudio",
+  "description": "Native Android dual audio manager that routes cellular calls to Bluetooth earbuds while keeping multimedia playback on the phone speaker.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

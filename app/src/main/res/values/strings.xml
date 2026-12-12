@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SplitAudio</string>
+    <string name="app_tagline">Dual Audio Routing Manager</string>
+    <string name="dialer_activity_label">SplitAudio Dialer</string>
+    <string name="incoming_call_activity_label">SplitAudio Call</string>
+
+    <!-- Navigation -->
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_diagnostics">Diagnostics</string>
+    <string name="nav_settings">Settings</string>
+    <string name="nav_dialer">Dialer</string>
+
+    <!-- Dashboard -->
+    <string name="enable_split_audio">Enable Split Audio</string>
+    <string name="split_audio_subtitle">Route calls to Bluetooth, media to phone speaker</string>
+    <string name="call_audio_card_title">Call Audio</string>
+    <string name="media_audio_card_title">Media Audio</string>
+    <string name="call_volume_label">Call Volume</string>
+    <string name="media_volume_label">Media Volume</string>
+    <string name="microphone_muted">Microphone Muted</string>
+    <string name="microphone_live">Microphone Live</string>
+    <string name="active_call_duration">Call Duration</string>
+    <string name="no_active_call">Standby — No Active Call</string>
+    <string name="media_playing">Playback Active</string>
+    <string name="media_idle">Media Standby</string>
+    <string name="speaker_select_action">Phone Speaker</string>
+    <string name="bt_profile_guide_action">Separate BT Media</string>
+    <string name="run_feasibility_test_action">Run Split Test</string>
+    <string name="preview_floating_bar_action">Preview Floating Bar</string>
+
+    <!-- Floating Bar & Notifications -->
+    <string name="notification_channel_overlay_name">SplitAudio Active Routing</string>
+    <string name="notification_channel_overlay_desc">Maintains the floating call control bar and dual audio routing during calls.</string>
+    <string name="notification_channel_incoming_name">Incoming Calls</string>
+    <string name="notification_channel_incoming_desc">Incoming cellular call alerts when SplitAudio is set as the optional default dialer.</string>
+    <string name="notification_overlay_title">SplitAudio Active</string>
+    <string name="notification_overlay_text">Managing call and media audio routing</string>
+    <string name="floating_confirm_end_call">Tap Again to End</string>
+    <string name="floating_end_call">End Call</string>
+    <string name="floating_privacy_alert_title">Bluetooth Disconnected</string>
+    <string name="floating_privacy_alert_body">Call moved to earpiece &amp; mic muted</string>
+
+    <!-- Accessibility descriptions -->
+    <string name="cd_mic_toggle">Toggle microphone mute</string>
+    <string name="cd_end_call">End active call</string>
+    <string name="cd_audio_output">Switch call audio output</string>
+    <string name="cd_expand_bar">Expand floating call bar</string>
+    <string name="cd_collapse_bar">Collapse floating call bar</string>
+    <string name="cd_bluetooth_status">Bluetooth headset status</string>
+    <string name="cd_speaker_output">Phone built-in loudspeaker</string>
+    <string name="cd_refresh_diagnostics">Refresh hardware diagnostics</string>
+</resources>
