@@ -57,10 +57,12 @@ import com.example.ui.theme.LocalSplitSemanticColors
 fun DiagnosticsScreen(
     report: DiagnosticReport,
     feasibilityState: FeasibilityTestState,
+    isInActiveCall: Boolean,
     onRunFeasibilityTest: () -> Unit,
     onConfirmFeasibility: (Boolean) -> Unit,
     onResetFeasibility: () -> Unit,
     onOpenBluetoothSettings: () -> Unit,
+    onOpenSoundSettings: () -> Unit,
     onRefresh: () -> Unit
 ) {
     val semantic = LocalSplitSemanticColors.current
@@ -174,6 +176,7 @@ fun DiagnosticsScreen(
             item {
                 FeasibilityTestCard(
                     state = feasibilityState,
+                    isInActiveCall = isInActiveCall,
                     onRunTest = {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         onRunFeasibilityTest()
@@ -183,7 +186,8 @@ fun DiagnosticsScreen(
                         onConfirmFeasibility(separated)
                     },
                     onReset = onResetFeasibility,
-                    onOpenBluetoothSettings = onOpenBluetoothSettings
+                    onOpenBluetoothSettings = onOpenBluetoothSettings,
+                    onOpenSoundSettings = onOpenSoundSettings
                 )
             }
 
@@ -397,10 +401,12 @@ fun DiagnosticsScreen(
 @Composable
 private fun FeasibilityTestCard(
     state: FeasibilityTestState,
+    isInActiveCall: Boolean,
     onRunTest: () -> Unit,
     onConfirm: (Boolean) -> Unit,
     onReset: () -> Unit,
-    onOpenBluetoothSettings: () -> Unit
+    onOpenBluetoothSettings: () -> Unit,
+    onOpenSoundSettings: () -> Unit
 ) {
     val semantic = LocalSplitSemanticColors.current
 
@@ -434,27 +440,56 @@ private fun FeasibilityTestCard(
                         )
                     }
                 }
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Live Audio-Routing Feasibility Test",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Plays two distinct real hardware tones to verify call vs. media separation",
+                        text = "Reads real AudioTrack.routedDevice from Android",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
+            // Honest Idle vs Active Call Mode Pill
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (isInActiveCall) semantic.verifiedContainer else semantic.warningContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (isInActiveCall) semantic.verified.copy(alpha = 0.45f) else semantic.warning.copy(alpha = 0.45f)
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (isInActiveCall) semantic.verified else semantic.warning)
+                    )
+                    Text(
+                        text = if (isInActiveCall) {
+                            "ACTIVE CALL DETECTED — Running the test now measures real call-time speaker routing."
+                        } else {
+                            "CURRENTLY IDLE — Idle tests sound fine even on phones that block speaker media during a real call. Start a phone call, then run this test DURING the call."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
             when (state) {
                 FeasibilityTestState.Idle -> {
-                    Text(
-                        text = "Tip: Run this test once while idle and once DURING an active cellular call to inspect the real AudioTrack.routedDevice on your hardware.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                     Button(
                         onClick = onRunTest,
                         modifier = Modifier
@@ -463,7 +498,13 @@ private fun FeasibilityTestCard(
                             .testTag("start_feasibility_test_button"),
                         shape = MaterialTheme.shapes.medium
                     ) {
-                        Text("Run Simultaneous Dual-Stream Test")
+                        Text(
+                            if (isInActiveCall) {
+                                "Run Test During Active Call"
+                            } else {
+                                "Run Idle Dual-Stream Test"
+                            }
+                        )
                     }
                 }
 
@@ -498,6 +539,11 @@ private fun FeasibilityTestCard(
                             modifier = Modifier.padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            Text(
+                                text = "Test Context: ${if (state.inCallModeDuringTest) "ACTIVE CALL" else "IDLE (Not in a real call)"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (state.inCallModeDuringTest) semantic.verified else semantic.warning
+                            )
                             Text(
                                 text = "Measured Call Track Output: ${state.actualCallRoutedDevice}",
                                 style = MaterialTheme.typography.labelSmall,
@@ -566,12 +612,20 @@ private fun FeasibilityTestCard(
                 is FeasibilityTestState.VerifiedSeparated -> {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = semantic.verifiedContainer
+                        color = if (state.verifiedDuringActiveCall) {
+                            semantic.verifiedContainer
+                        } else {
+                            semantic.warningContainer
+                        }
                     ) {
                         Text(
                             text = state.summary,
                             style = MaterialTheme.typography.bodySmall,
-                            color = semantic.verified,
+                            color = if (state.verifiedDuringActiveCall) {
+                                semantic.verified
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
                             modifier = Modifier.padding(12.dp)
                         )
                     }
@@ -580,7 +634,7 @@ private fun FeasibilityTestCard(
                         modifier = Modifier.defaultMinSize(minHeight = 44.dp),
                         shape = MaterialTheme.shapes.small
                     ) {
-                        Text("Run Test Again")
+                        Text(if (state.verifiedDuringActiveCall) "Run Test Again" else "Re-Test During a Call")
                     }
                 }
 
@@ -602,7 +656,7 @@ private fun FeasibilityTestCard(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = onOpenBluetoothSettings,
+                            onClick = if (state.isOemHalLimitation) onOpenSoundSettings else onOpenBluetoothSettings,
                             modifier = Modifier
                                 .weight(1f)
                                 .defaultMinSize(minHeight = 44.dp),
@@ -614,7 +668,7 @@ private fun FeasibilityTestCard(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("BT Settings")
+                            Text(if (state.isOemHalLimitation) "Sound Settings" else "BT Settings")
                         }
                         OutlinedButton(
                             onClick = onReset,

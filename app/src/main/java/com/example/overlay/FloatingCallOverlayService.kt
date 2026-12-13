@@ -37,9 +37,12 @@ import com.example.SplitAudioApplication
 import com.example.ui.theme.SplitAudioTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -67,6 +70,13 @@ private class OverlayLifecycleOwner : LifecycleOwner, ViewModelStoreOwner, Saved
     }
 }
 
+/**
+ * Dual-mode Android 14+ compliant foreground service:
+ * 1. Standby Monitoring Mode (ACTION_START_MONITORING): stays alive quietly while Split Audio is armed
+ *    so Android 12–15 / Vivo Funtouch OS never blocks floating bar creation when a call starts in background.
+ * 2. Active Call / Preview Mode: immediately attaches the draggable edge-snapping Compose pill to WindowManager,
+ *    and automatically detaches the pill the instant the call ends.
+ */
 class FloatingCallOverlayService : Service() {
 
     private var windowManager: WindowManager? = null
@@ -78,6 +88,9 @@ class FloatingCallOverlayService : Service() {
 
     private val expandedState = mutableStateOf(false)
     private var isPreviewSession = false
+    private var isMonitoringMode = false
+    private var observerStarted = false
+    private var livePollJob: Job? = null
 
     private val app: SplitAudioApplication
         get() = application as SplitAudioApplication
@@ -92,6 +105,8 @@ class FloatingCallOverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         if (action == ACTION_DISMISS) {
+            isPreviewSession = false
+            isMonitoringMode = false
             stopSelf()
             return START_NOT_STICKY
         }
@@ -101,25 +116,92 @@ class FloatingCallOverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        isPreviewSession = action == ACTION_SHOW_PREVIEW
-        startForegroundSafe()
-
-        if (overlayView == null) {
-            attachOverlayWindow()
-            observeAutoDismiss()
+        when (action) {
+            ACTION_SHOW_PREVIEW -> {
+                isPreviewSession = true
+            }
+            ACTION_START_MONITORING -> {
+                isMonitoringMode = true
+            }
+            ACTION_SHOW_CALL -> {
+                isPreviewSession = false
+                isMonitoringMode = app.audioRoutingEngine.routingState.value.isSplitRequested
+            }
         }
 
-        return START_NOT_STICKY
+        startForegroundSafe()
+        startStateObserversIfNeeded()
+        syncOverlayVisibility()
+
+        return START_STICKY
     }
 
     override fun onDestroy() {
+        livePollJob?.cancel()
         snapAnimator?.cancel()
         serviceScope.cancel()
         detachOverlayWindow()
         super.onDestroy()
     }
 
-    private fun startForegroundSafe() {
+    private fun startStateObserversIfNeeded() {
+        if (observerStarted) return
+        observerStarted = true
+
+        serviceScope.launch {
+            app.callCoordinator.callState.collectLatest { state ->
+                if (state.isCallOngoing) {
+                    isPreviewSession = false
+                }
+                syncOverlayVisibility()
+            }
+        }
+
+        serviceScope.launch {
+            app.audioRoutingEngine.routingState.collectLatest { routing ->
+                isMonitoringMode = routing.isSplitRequested
+                syncOverlayVisibility()
+            }
+        }
+
+        // Lightweight safety poll while service is active so OEM ROMs (Vivo/Funtouch) never miss
+        // a cellular or WhatsApp call mode transition while SplitAudio is in the background.
+        livePollJob?.cancel()
+        livePollJob = serviceScope.launch {
+            while (isActive) {
+                app.callCoordinator.pollLiveCallStateNow()
+                delay(1500L)
+            }
+        }
+    }
+
+    private fun syncOverlayVisibility() {
+        val callState = app.callCoordinator.callState.value
+        val prefs = app.callCoordinator.preferences.value
+        val shouldShowPill = Settings.canDrawOverlays(this) && (
+            isPreviewSession ||
+                callState.isOverlayPreviewMode ||
+                (callState.isCallOngoing && prefs.showFloatingBarOnCall)
+            )
+
+        if (shouldShowPill) {
+            if (overlayView == null) {
+                attachOverlayWindow()
+            }
+            updateNotification(activeOverlay = true)
+        } else {
+            if (overlayView != null) {
+                detachOverlayWindow()
+            }
+            if (isMonitoringMode || app.audioRoutingEngine.routingState.value.isSplitRequested) {
+                updateNotification(activeOverlay = false)
+            } else {
+                stopSelf()
+            }
+        }
+    }
+
+    private fun buildNotification(activeOverlay: Boolean): Notification {
         val notificationManager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && notificationManager != null) {
             val channel = NotificationChannel(
@@ -149,20 +231,25 @@ class FloatingCallOverlayService : Service() {
             Notification.Builder(this)
         }
 
-        val notification = builder
+        val contentText = when {
+            isPreviewSession -> "Floating call pill preview active"
+            activeOverlay -> getString(R.string.notification_overlay_text)
+            else -> "SplitAudio armed — floating pill will appear automatically when a call starts"
+        }
+
+        return builder
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(getString(R.string.notification_overlay_title))
-            .setContentText(
-                if (isPreviewSession) {
-                    "Floating call pill preview active"
-                } else {
-                    getString(R.string.notification_overlay_text)
-                }
+            .setContentTitle(
+                if (activeOverlay) getString(R.string.notification_overlay_title) else "SplitAudio Armed"
             )
+            .setContentText(contentText)
             .setOngoing(true)
             .setContentIntent(pendingIntent)
             .build()
+    }
 
+    private fun startForegroundSafe() {
+        val notification = buildNotification(activeOverlay = overlayView != null)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -174,14 +261,9 @@ class FloatingCallOverlayService : Service() {
         }
     }
 
-    private fun observeAutoDismiss() {
-        serviceScope.launch {
-            app.callCoordinator.callState.collectLatest { state ->
-                if (!state.isCallOngoing && !state.isOverlayPreviewMode && !isPreviewSession) {
-                    stopSelf()
-                }
-            }
-        }
+    private fun updateNotification(activeOverlay: Boolean) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        runCatching { nm.notify(NOTIFICATION_ID, buildNotification(activeOverlay)) }
     }
 
     private fun attachOverlayWindow() {
@@ -202,6 +284,7 @@ class FloatingCallOverlayService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -210,6 +293,7 @@ class FloatingCallOverlayService : Service() {
             y = initialY
         }
         layoutParams = params
+        expandedState.value = false
 
         val lifecycleOwner = OverlayLifecycleOwner().also { it.onCreate() }
         overlayLifecycleOwner = lifecycleOwner
@@ -264,7 +348,7 @@ class FloatingCallOverlayService : Service() {
                         onClosePreview = {
                             isPreviewSession = false
                             app.callCoordinator.stopOverlayPreview()
-                            stopSelf()
+                            syncOverlayVisibility()
                         }
                     )
                 }
@@ -342,6 +426,7 @@ class FloatingCallOverlayService : Service() {
     }
 
     companion object {
+        const val ACTION_START_MONITORING = "com.example.splitaudio.ACTION_START_MONITORING"
         const val ACTION_SHOW_CALL = "com.example.splitaudio.ACTION_SHOW_CALL"
         const val ACTION_SHOW_PREVIEW = "com.example.splitaudio.ACTION_SHOW_PREVIEW"
         const val ACTION_DISMISS = "com.example.splitaudio.ACTION_DISMISS"

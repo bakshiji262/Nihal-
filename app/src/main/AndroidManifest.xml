@@ -116,6 +116,15 @@
                 android:value="dual_audio_call_routing_and_floating_call_control_bar" />
         </service>
 
+        <!-- Manifest receiver so live cellular calls wake call monitoring reliably -->
+        <receiver
+            android:name=".telecom.PhoneStateReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.PHONE_STATE" />
+            </intent-filter>
+        </receiver>
+
     </application>
 
 </manifest>

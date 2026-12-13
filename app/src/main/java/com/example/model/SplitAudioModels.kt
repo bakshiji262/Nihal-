@@ -92,7 +92,10 @@ sealed interface FeasibilityTestState {
         val a2dpConflictDetected: Boolean,
         val inCallModeDuringTest: Boolean
     ) : FeasibilityTestState
-    data class VerifiedSeparated(val summary: String) : FeasibilityTestState
+    data class VerifiedSeparated(
+        val summary: String,
+        val verifiedDuringActiveCall: Boolean = false
+    ) : FeasibilityTestState
     data class ConflictObserved(
         val summary: String,
         val isOemHalLimitation: Boolean = false

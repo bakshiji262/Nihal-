@@ -7,7 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -73,6 +73,7 @@ class CallSessionCoordinator(
     private var durationTickerJob: Job? = null
     private var callStartElapsedRealtime: Long = 0L
     private var autoEnabledForCurrentCall: Boolean = false
+    private var lastTelephonyState: Int = TelephonyManager.CALL_STATE_IDLE
     private var started = false
 
     private val phoneStateReceiver = object : BroadcastReceiver() {
@@ -111,6 +112,14 @@ class CallSessionCoordinator(
             }
         }
 
+        // Observe live Android AudioManager mode changes (detects BOTH cellular MODE_IN_CALL
+        // and WhatsApp/VoIP MODE_IN_COMMUNICATION even without READ_PHONE_STATE!)
+        scope.launch {
+            audioEngine.audioModeFlow.collectLatest { mode ->
+                reconcileAudioModeForLiveCall(mode)
+            }
+        }
+
         scope.launch {
             audioEngine.routingState.collectLatest { routing ->
                 val inferredRoute = when {
@@ -143,7 +152,40 @@ class CallSessionCoordinator(
     fun refreshCompanionMonitor() {
         unregisterCompanionTelephonyMonitor()
         registerCompanionTelephonyMonitor()
-        pollCurrentCallStateIfPermitted()
+        pollLiveCallStateNow()
+    }
+
+    fun onExternalPhoneStateBroadcast(telephonyState: Int) {
+        onCompanionCallStateChanged(telephonyState)
+    }
+
+    /**
+     * Starts the lightweight foreground monitoring service while SplitAudio is in the foreground
+     * so Vivo Funtouch OS / Android 12–15 cannot kill the process or block floating overlay
+     * attachment when a live call starts while using another app.
+     */
+    fun ensureMonitoringServiceRunning() {
+        if (!Settings.canDrawOverlays(context)) return
+        val intent = Intent(context, FloatingCallOverlayService::class.java).apply {
+            action = if (_callState.value.isCallOngoing) {
+                FloatingCallOverlayService.ACTION_SHOW_CALL
+            } else {
+                FloatingCallOverlayService.ACTION_START_MONITORING
+            }
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+    }
+
+    fun stopMonitoringServiceIfNotInCall() {
+        if (!_callState.value.isCallOngoing && !_callState.value.isOverlayPreviewMode) {
+            stopOverlayService()
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -177,7 +219,7 @@ class CallSessionCoordinator(
             )
             phoneStateReceiverRegistered = true
         }
-        pollCurrentCallStateIfPermitted()
+        pollLiveCallStateNow()
     }
 
     private fun unregisterCompanionTelephonyMonitor() {
@@ -194,27 +236,83 @@ class CallSessionCoordinator(
     }
 
     @SuppressLint("MissingPermission")
-    private fun pollCurrentCallStateIfPermitted() {
+    fun pollLiveCallStateNow() {
         if (inCallBridge != null) return
+        val mode = audioEngine.pollAudioModeNow()
         val hasReadPhone = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.READ_PHONE_STATE
         ) == PackageManager.PERMISSION_GRANTED
-        if (!hasReadPhone) return
 
-        val inCall = runCatching { telecomManager?.isInCall == true }.getOrDefault(false)
-        if (inCall && !_callState.value.isCallOngoing) {
-            onCompanionCallStateChanged(TelephonyManager.CALL_STATE_OFFHOOK)
+        val telecomInCall = if (hasReadPhone) {
+            runCatching { telecomManager?.isInCall == true }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        if (telecomInCall) {
+            if (!_callState.value.isCallOngoing) {
+                onCompanionCallStateChanged(TelephonyManager.CALL_STATE_OFFHOOK)
+            }
+        } else {
+            reconcileAudioModeForLiveCall(mode)
+        }
+    }
+
+    private fun reconcileAudioModeForLiveCall(mode: Int) {
+        if (inCallBridge != null) return
+
+        val modeStatus = when (mode) {
+            AudioManager.MODE_RINGTONE -> CallStatus.RINGING
+            AudioManager.MODE_IN_CALL -> CallStatus.ACTIVE
+            AudioManager.MODE_IN_COMMUNICATION -> CallStatus.ACTIVE
+            else -> CallStatus.IDLE
+        }
+
+        if (modeStatus != CallStatus.IDLE) {
+            val previousOngoing = _callState.value.isCallOngoing
+            val label = when (mode) {
+                AudioManager.MODE_IN_COMMUNICATION -> "VoIP / App Call"
+                AudioManager.MODE_RINGTONE -> "Incoming Call"
+                else -> "Active Cellular Call"
+            }
+            if (_callState.value.status != modeStatus || !previousOngoing) {
+                _callState.update { current ->
+                    current.copy(
+                        status = modeStatus,
+                        callerDisplay = label,
+                        controlSource = CallControlSource.COMPANION_TELECOM,
+                        isOverlayPreviewMode = false
+                    )
+                }
+                handleCallTransition(previousOngoing = previousOngoing, newStatus = modeStatus)
+            }
+        } else if (lastTelephonyState == TelephonyManager.CALL_STATE_IDLE && _callState.value.isCallOngoing) {
+            // Audio mode returned to NORMAL and telephony is IDLE -> call ended
+            _callState.update { current ->
+                current.copy(
+                    status = CallStatus.IDLE,
+                    callerDisplay = "",
+                    controlSource = CallControlSource.NONE,
+                    privacyAlertActive = false,
+                    privacyAlertMessage = null
+                )
+            }
+            handleCallTransition(previousOngoing = true, newStatus = CallStatus.IDLE)
         }
     }
 
     private fun onCompanionCallStateChanged(telephonyState: Int) {
-        if (inCallBridge != null) return // InCallService has authoritative call state
+        lastTelephonyState = telephonyState
+        if (inCallBridge != null) return
 
         val newStatus = when (telephonyState) {
             TelephonyManager.CALL_STATE_RINGING -> CallStatus.RINGING
             TelephonyManager.CALL_STATE_OFFHOOK -> CallStatus.ACTIVE
-            else -> CallStatus.IDLE
+            else -> {
+                // Only drop to IDLE if audio mode isn't still in VoIP/call
+                if (audioEngine.isInCallOrCommunicationMode()) CallStatus.ACTIVE else CallStatus.IDLE
+            }
         }
 
         val previousOngoing = _callState.value.isCallOngoing
@@ -321,11 +419,14 @@ class CallSessionCoordinator(
                 stopDurationTicker()
                 autoEnabledForCurrentCall = false
                 if (_preferences.value.restoreAudioOnCallEnd) {
-                    audioEngine.disableSplitAudio(restorePrevious = true)
+                    audioEngine.restorePreviousRouting()
                 } else {
                     audioEngine.refreshState()
                 }
-                stopOverlayService()
+                // Keep lightweight standby monitoring if user still has Split Audio armed; otherwise stop
+                if (!audioEngine.routingState.value.isSplitRequested) {
+                    stopOverlayService()
+                }
             }
         }
     }
@@ -348,7 +449,6 @@ class CallSessionCoordinator(
         if (!_callState.value.isCallOngoing) return
         if (!_preferences.value.btDisconnectPrivacyGuard) return
 
-        // Privacy Guard: immediately move call to earpiece + mute mic so private audio never leaks on speaker
         inCallBridge?.setCallAudioRoute(AudioOutputRoute.EARPIECE)
         inCallBridge?.setCallMuted(true)
         audioEngine.forcePrivacyEarpieceAndMute()
@@ -370,14 +470,11 @@ class CallSessionCoordinator(
         }
     }
 
-    // --- Call Actions (Unified across InCallService & Companion Mode) ---
+    // --- Call Actions ---
 
     fun toggleMicrophoneMute(): RoutingActionResult {
         val nextMuted = !_callState.value.isMuted
-        val bridge = inCallBridge
-        if (bridge != null) {
-            bridge.setCallMuted(nextMuted)
-        }
+        inCallBridge?.setCallMuted(nextMuted)
         audioEngine.setMicrophoneMute(nextMuted)
         _callState.update { it.copy(isMuted = nextMuted) }
         return RoutingActionResult(
@@ -391,8 +488,7 @@ class CallSessionCoordinator(
     }
 
     fun switchCallOutput(route: AudioOutputRoute): RoutingActionResult {
-        val bridge = inCallBridge
-        val bridgeSuccess = bridge?.setCallAudioRoute(route) ?: false
+        val bridgeSuccess = inCallBridge?.setCallAudioRoute(route) ?: false
         val engineResult = audioEngine.routeCommunicationTo(route)
         if (bridgeSuccess || engineResult.success) {
             _callState.update {
@@ -475,7 +571,7 @@ class CallSessionCoordinator(
 
     fun stopOverlayPreview() {
         _callState.update { it.copy(isOverlayPreviewMode = false) }
-        if (!_callState.value.isCallOngoing) {
+        if (!_callState.value.isCallOngoing && !audioEngine.routingState.value.isSplitRequested) {
             stopOverlayService()
         }
     }
@@ -506,8 +602,6 @@ class CallSessionCoordinator(
         }
         runCatching { context.stopService(intent) }
     }
-
-    // --- Monotonic Call Duration Ticker ---
 
     private fun startDurationTickerIfNeeded() {
         if (durationTickerJob?.isActive == true) return

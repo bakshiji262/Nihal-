@@ -69,6 +69,9 @@ class SplitAudioViewModel(application: Application) : AndroidViewModel(applicati
         audioEngine.bluetoothMonitor.refresh()
         audioEngine.refreshState()
         callCoordinator.refreshCompanionMonitor()
+        if (routingState.value.isSplitRequested && preferences.value.showFloatingBarOnCall) {
+            callCoordinator.ensureMonitoringServiceRunning()
+        }
     }
 
     fun clearStatusMessage() {
@@ -77,11 +80,17 @@ class SplitAudioViewModel(application: Application) : AndroidViewModel(applicati
 
     fun toggleSplitAudio(enable: Boolean) {
         val result = if (enable) {
-            audioEngine.enableSplitAudio(
+            val res = audioEngine.enableSplitAudio(
                 isCallActive = callState.value.isCallOngoing || audioEngine.isInCallOrCommunicationMode()
             )
+            if (res.success && preferences.value.showFloatingBarOnCall) {
+                callCoordinator.ensureMonitoringServiceRunning()
+            }
+            res
         } else {
-            audioEngine.disableSplitAudio(restorePrevious = preferences.value.restoreAudioOnCallEnd)
+            val res = audioEngine.disableSplitAudio(restorePrevious = preferences.value.restoreAudioOnCallEnd)
+            callCoordinator.stopMonitoringServiceIfNotInCall()
+            res
         }
         if (result.message.isNotBlank()) {
             _statusBannerMessage.value = result.message

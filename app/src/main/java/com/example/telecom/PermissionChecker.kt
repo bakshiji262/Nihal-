@@ -91,6 +91,11 @@ object PermissionChecker {
         }
     }
 
+    fun createSoundSettingsIntent(): Intent {
+        return Intent(Settings.ACTION_SOUND_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
     fun createDefaultAppsSettingsIntent(): Intent {
         return Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
